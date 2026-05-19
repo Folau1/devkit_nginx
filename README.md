@@ -2,41 +2,100 @@
 
 Тестовый стенд показывает корректную передачу `X-Forwarded-For` через несколько nginx reverse proxy.
 
-## Что проверяется
+## Задача
 
-1. Пользовательский запрос может прийти на любой nginx.
-2. Запрос может пройти через один nginx или через цепочку nginx.
-3. Приложение получает в `X-Forwarded-For` IP пользователя и все nginx, через которые прошел запрос.
-4. Поддельный `X-Forwarded-For`, присланный пользователем, отбрасывается.
+Есть несколько nginx в режиме reverse proxy (`proxy_pass`).
 
-## Состав стенда
+Запрос пользователя может:
+- прийти на любой nginx
+- пройти через один nginx
+- пройти через цепочку nginx
 
-- `nginx1` — порт `8081`, IP в docker-сети `172.28.0.11`
-- `nginx2` — порт `8082`, IP в docker-сети `172.28.0.12`
-- `nginx3` — порт `8083`, IP в docker-сети `172.28.0.13`
-- `app` — простое HTTP-приложение на Python, выводит полученный `X-Forwarded-For`
+Примеры:
 
-## Запуск
+```text
+client -> nginx1 -> app
+client -> nginx2 -> app
+client -> nginx3 -> app
+
+client -> nginx1 -> nginx2 -> app
+client -> nginx2 -> nginx3 -> app
+client -> nginx1 -> nginx2 -> nginx3 -> app
+```
+
+Приложение должно получить:
+- IP пользователя
+- IP всех nginx, через которые прошел запрос
+
+При этом пользователь не должен иметь возможности подменить `X-Forwarded-For`.
+
+---
+
+# Состав стенда
+
+В стенде используется:
+
+- nginx1
+- nginx2
+- nginx3
+- простое HTTP приложение на Python
+
+## Схема
+
+```text
+client -> nginx1 -> nginx2 -> nginx3 -> app
+```
+
+Где:
+- nginx1 — edge proxy
+- nginx2/nginx3 — internal proxy
+
+---
+
+# Запуск
 
 ```bash
 docker compose up --build
 ```
 
-В другом терминале можно выполнять проверки через `curl`.
+После запуска:
 
-## Основная идея решения
+| Сервис | Порт |
+|---|---|
+| nginx1 | 8081 |
+| nginx2 | 8082 |
+| nginx3 | 8083 |
 
-Обычный вариант:
+---
+
+# Почему обычный proxy_add_x_forwarded_for не подходит
+
+Стандартный вариант:
 
 ```nginx
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 ```
 
-для этой задачи не подходит, потому что пользователь может сам прислать заголовок `X-Forwarded-For`, и nginx добавит к нему адрес клиента.
+не решает задачу безопасности.
 
-В этом стенде nginx доверяет входящему `X-Forwarded-For` только если запрос пришел от одного из внутренних nginx:
+Если пользователь сам отправит:
+
+```bash
+curl -H "X-Forwarded-For: 8.8.8.8"
+```
+
+то фейковый IP попадет в приложение.
+
+---
+
+# Решение
+
+Используется `real_ip_module`.
+
+Nginx доверяет `X-Forwarded-For` только от внутренних proxy.
 
 ```nginx
+# доверяем только своим nginx
 set_real_ip_from 172.28.0.11;
 set_real_ip_from 172.28.0.12;
 set_real_ip_from 172.28.0.13;
@@ -45,8 +104,12 @@ real_ip_header X-Forwarded-For;
 real_ip_recursive on;
 ```
 
-Если запрос пришел снаружи, цепочка начинается заново с реального IP клиента.
-Если запрос пришел от доверенного nginx, к уже проверенной цепочке добавляется IP предыдущего nginx.
+Если запрос пришел извне:
+- пользовательский `X-Forwarded-For` игнорируется
+- цепочка начинается заново с реального IP клиента
+
+Если запрос пришел от доверенного nginx:
+- к цепочке добавляется IP предыдущего proxy
 
 ```nginx
 map $realip_remote_addr $safe_x_forwarded_for {
@@ -57,111 +120,153 @@ map $realip_remote_addr $safe_x_forwarded_for {
 proxy_set_header X-Forwarded-For $safe_x_forwarded_for;
 ```
 
-## Протокол тестирования
+---
 
-### 1. Прямой запрос через nginx1
+# Протокол тестирования
 
-```bash
-curl -s http://localhost:8081/ | jq .x_forwarded_for
-```
-
-Ожидается примерно:
-
-```text
-"172.28.0.1"
-```
-
-`172.28.0.1` — docker gateway, то есть внешний клиент относительно docker-сети.
-
-### 2. Прямой запрос через nginx2
+## 1. Прямой запрос через nginx1
 
 ```bash
-curl -s http://localhost:8082/ | jq .x_forwarded_for
+curl -s http://localhost:8081/
 ```
 
-Ожидается:
+Результат:
 
-```text
-"172.28.0.1"
+```json
+{
+  "x_forwarded_for": "172.28.0.1"
+}
 ```
 
-### 3. Прямой запрос через nginx3
+---
+
+## 2. Прямой запрос через nginx2
 
 ```bash
-curl -s http://localhost:8083/ | jq .x_forwarded_for
+curl -s http://localhost:8082/
 ```
 
-Ожидается:
+Результат:
 
-```text
-"172.28.0.1"
+```json
+{
+  "x_forwarded_for": "172.28.0.1"
+}
 ```
 
-### 4. Цепочка nginx1 -> nginx2 -> приложение
+---
+
+## 3. Прямой запрос через nginx3
 
 ```bash
-curl -s http://localhost:8081/via-nginx2/ | jq .x_forwarded_for
+curl -s http://localhost:8083/
 ```
 
-Ожидается:
+Результат:
 
-```text
-"172.28.0.1, 172.28.0.11"
+```json
+{
+  "x_forwarded_for": "172.28.0.1"
+}
 ```
 
-### 5. Цепочка nginx2 -> nginx3 -> приложение
+---
+
+## 4. Цепочка nginx1 -> nginx2 -> app
 
 ```bash
-curl -s http://localhost:8082/via-nginx3/ | jq .x_forwarded_for
+curl -s http://localhost:8081/via-nginx2/
 ```
 
-Ожидается:
+Результат:
 
-```text
-"172.28.0.1, 172.28.0.12"
+```json
+{
+  "x_forwarded_for": "172.28.0.1, 172.28.0.11"
+}
 ```
 
-### 6. Цепочка nginx1 -> nginx2 -> nginx3 -> приложение
+---
+
+## 5. Цепочка nginx2 -> nginx3 -> app
 
 ```bash
-curl -s http://localhost:8081/via-nginx2-nginx3/ | jq .x_forwarded_for
+curl -s http://localhost:8082/via-nginx3/
 ```
 
-Ожидается:
+Результат:
 
-```text
-"172.28.0.1, 172.28.0.11, 172.28.0.12"
+```json
+{
+  "x_forwarded_for": "172.28.0.1, 172.28.0.12"
+}
 ```
 
-### 7. Проверка защиты от поддельного X-Forwarded-For при прямом входе
+---
+
+## 6. Цепочка nginx1 -> nginx2 -> nginx3 -> app
 
 ```bash
-curl -s -H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2' http://localhost:8081/ | jq .x_forwarded_for
+curl -s http://localhost:8081/via-nginx2-nginx3/
 ```
 
-Ожидается:
+Результат:
 
-```text
-"172.28.0.1"
+```json
+{
+  "x_forwarded_for": "172.28.0.1, 172.28.0.11, 172.28.0.12"
+}
 ```
 
-Поддельные адреса `1.1.1.1, 2.2.2.2` не должны попасть в приложение.
+---
 
-### 8. Проверка защиты от поддельного X-Forwarded-For при цепочке
+# Проверка защиты от подмены X-Forwarded-For
+
+## 7. Поддельный X-Forwarded-For при прямом запросе
 
 ```bash
-curl -s -H 'X-Forwarded-For: 1.1.1.1, 2.2.2.2' http://localhost:8081/via-nginx2-nginx3/ | jq .x_forwarded_for
+curl -s \
+  -H "X-Forwarded-For: 1.1.1.1, 2.2.2.2" \
+  http://localhost:8081/
 ```
 
-Ожидается:
+Результат:
 
-```text
-"172.28.0.1, 172.28.0.11, 172.28.0.12"
+```json
+{
+  "x_forwarded_for": "172.28.0.1"
+}
 ```
 
-Поддельный пользовательский заголовок не проходит дальше первого nginx.
+Фейковый заголовок пользователя был отброшен.
 
-## Примечание
+---
 
-В реальном окружении в `set_real_ip_from` нужно указывать только IP или подсети доверенных балансировщиков/прокси.
-Нельзя бездумно доверять всей внешней сети.
+## 8. Поддельный X-Forwarded-For при цепочке nginx
+
+```bash
+curl -s \
+  -H "X-Forwarded-For: 1.1.1.1, 2.2.2.2" \
+  http://localhost:8081/via-nginx2-nginx3/
+```
+
+Результат:
+
+```json
+{
+  "x_forwarded_for": "172.28.0.1, 172.28.0.11, 172.28.0.12"
+}
+```
+
+Поддельный пользовательский `X-Forwarded-For` не проходит дальше первого nginx.
+
+---
+
+# Итог
+
+В результате приложение получает:
+- реальный IP пользователя
+- всю цепочку proxy
+- защиту от подмены `X-Forwarded-For` со стороны клиента
+
+Решение работает как для одного reverse proxy, так и для цепочки nginx.
