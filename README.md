@@ -1,8 +1,19 @@
 # DevOps test task: nginx X-Forwarded-For chain
 
-Тестовый стенд показывает корректную передачу `X-Forwarded-For` через несколько nginx reverse proxy.
+Тестовый стенд показывает корректную передачу заголовка `X-Forwarded-For`
+через несколько nginx reverse proxy.
 
-## Задача
+---
+
+# Stack
+
+- nginx
+- docker compose
+- Python HTTP server
+
+---
+
+# Задача
 
 Есть несколько nginx в режиме reverse proxy (`proxy_pass`).
 
@@ -27,7 +38,8 @@ client -> nginx1 -> nginx2 -> nginx3 -> app
 - IP пользователя
 - IP всех nginx, через которые прошел запрос
 
-При этом пользователь не должен иметь возможности подменить `X-Forwarded-For`.
+При этом пользователь не должен иметь возможности подменить
+`X-Forwarded-For`.
 
 ---
 
@@ -40,7 +52,9 @@ client -> nginx1 -> nginx2 -> nginx3 -> app
 - nginx3
 - простое HTTP приложение на Python
 
-## Схема
+---
+
+# Схема
 
 ```text
 client -> nginx1 -> nginx2 -> nginx3 -> app
@@ -52,7 +66,38 @@ client -> nginx1 -> nginx2 -> nginx3 -> app
 
 ---
 
+# Project structure
+
+```text
+.
+├── docker-compose.yml
+├── nginx
+│   ├── common.conf
+│   ├── nginx1.conf
+│   ├── nginx2.conf
+│   └── nginx3.conf
+└── app
+    ├── Dockerfile
+    └── app.py
+```
+
+---
+
 # Запуск
+
+Клонирование репозитория:
+
+```bash
+git clone https://github.com/Folau1/devkit_nginx.git
+```
+
+Переход в директорию проекта:
+
+```bash
+cd devkit_nginx
+```
+
+Запуск:
 
 ```bash
 docker compose up --build
@@ -68,7 +113,7 @@ docker compose up --build
 
 ---
 
-# Почему обычный proxy_add_x_forwarded_for не подходит
+# Почему proxy_add_x_forwarded_for не подходит
 
 Стандартный вариант:
 
@@ -76,9 +121,9 @@ docker compose up --build
 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 ```
 
-не решает задачу безопасности.
+не подходит для данной задачи.
 
-Если пользователь сам отправит:
+Если пользователь отправит свой заголовок:
 
 ```bash
 curl -H "X-Forwarded-For: 8.8.8.8"
@@ -92,7 +137,8 @@ curl -H "X-Forwarded-For: 8.8.8.8"
 
 Используется `real_ip_module`.
 
-Nginx доверяет `X-Forwarded-For` только от внутренних proxy.
+Nginx доверяет `X-Forwarded-For`
+только от внутренних proxy.
 
 ```nginx
 # доверяем только своим nginx
@@ -106,7 +152,7 @@ real_ip_recursive on;
 
 Если запрос пришел извне:
 - пользовательский `X-Forwarded-For` игнорируется
-- цепочка начинается заново с реального IP клиента
+- цепочка начинается заново с IP клиента
 
 Если запрос пришел от доверенного nginx:
 - к цепочке добавляется IP предыдущего proxy
@@ -258,7 +304,8 @@ curl -s \
 }
 ```
 
-Поддельный пользовательский `X-Forwarded-For` не проходит дальше первого nginx.
+Поддельный пользовательский `X-Forwarded-For`
+не проходит дальше первого nginx.
 
 ---
 
@@ -267,6 +314,9 @@ curl -s \
 В результате приложение получает:
 - реальный IP пользователя
 - всю цепочку proxy
-- защиту от подмены `X-Forwarded-For` со стороны клиента
+- защиту от подмены `X-Forwarded-For`
 
-Решение работает как для одного reverse proxy, так и для цепочки nginx.
+Решение работает:
+- для одного nginx
+- для цепочки reverse proxy
+- без доверия пользовательскому X-Forwarded-For
